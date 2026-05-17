@@ -1,0 +1,25 @@
+version: "3.9"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - SANDBOX_IMAGE=python-sandbox:latest
+    volumes:
+      # Mount Docker socket so the API can spawn sibling containers
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Mount runner.py so containers can use it (absolute path used in executor.py)
+      - ./docker/runner.py:/app/docker/runner.py:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+# NOTE: Before running docker compose up, build the sandbox image once:
+#   docker build -t python-sandbox:latest -f docker/Dockerfile.sandbox docker/
