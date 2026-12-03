@@ -17,7 +17,8 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
-from app.executor import DockerExecutor, ExecutionResult
+from app.challenges import build_judge_script, get_platform_payload
+from app.executor import DockerExecutor, ExecutionResult, SUPPORTED_LANGUAGES
 from app.rate_limiter import RateLimiter
 
 # ---------------------------------------------------------------------------
@@ -67,8 +68,18 @@ app.add_middleware(
 
 
 class ExecuteRequest(BaseModel):
-    code: str = Field(..., description="Python source code to execute")
+    code: str = Field(..., description="Source code to execute")
     stdin: Optional[str] = Field("", description="Input to pass via stdin")
+    language: str = Field(
+        "python", description="Programming language (python, cpp, java)"
+    )
+
+    @field_validator("language")
+    @classmethod
+    def validate_language(cls, v: str) -> str:
+        if v not in SUPPORTED_LANGUAGES:
+            raise ValueError(f"Unsupported language: {v}. Supported: {SUPPORTED_LANGUAGES}")
+        return v
 
     @field_validator("code")
     @classmethod
@@ -95,19 +106,47 @@ class ExecuteResponse(BaseModel):
     error: str = ""
 
 
+class SubmitRequest(BaseModel):
+    challenge_id: str = Field(..., description="Challenge identifier")
+    code: str = Field(..., description="Learner solution code")
+
+
+class ChallengeResult(BaseModel):
+    challenge_id: str
+    passed: bool
+    failed_case: Optional[str] = None
+    message: str = ""
+    passed_count: int = 0
+    failed_count: int = 0
+    total_count: int = 0
+    cases: list[dict] = Field(default_factory=list)
+
+
+class PlatformResponse(BaseModel):
+    topic: dict
+    lessons: list[dict]
+    challenges: list[dict]
+
+
 # ---------------------------------------------------------------------------
 # Helper: run executor in thread pool (non-blocking)
 # ---------------------------------------------------------------------------
 
 
-async def run_in_thread(code: str, stdin: str) -> ExecutionResult:
+async def run_in_thread(code: str, stdin: str, language: str = "python") -> ExecutionResult:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         thread_pool,
         executor.run,
         code,
         stdin,
+        language,
     )
+
+
+async def run_judge_in_thread(challenge_id: str, code: str) -> ExecutionResult:
+    script = build_judge_script(challenge_id, code)
+    return await run_in_thread(script, "")
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +163,7 @@ async def execute(req: ExecuteRequest, client_ip: str = "unknown"):
             detail="Rate limit exceeded. Max 20 requests per minute.",
         )
 
-    result = await run_in_thread(req.code, req.stdin)
+    result = await run_in_thread(req.code, req.stdin or "", req.language)
 
     return ExecuteResponse(
         stdout=result.stdout,
@@ -133,7 +172,6 @@ async def execute(req: ExecuteRequest, client_ip: str = "unknown"):
         duration_ms=result.duration_ms,
         error=result.error,
     )
-
 
 # ---------------------------------------------------------------------------
 # WebSocket  WS /ws/execute
@@ -149,57 +187,58 @@ async def execute(req: ExecuteRequest, client_ip: str = "unknown"):
 # ---------------------------------------------------------------------------
 
 
-@app.websocket("/ws/execute")
-async def ws_execute(websocket: WebSocket):
-    await websocket.accept()
-    try:
-        raw = await asyncio.wait_for(websocket.receive_text(), timeout=30)
-        data = json.loads(raw)
-    except asyncio.TimeoutError:
-        await websocket.send_json({"type": "error", "message": "No message received in 30s"})
-        await websocket.close()
-        return
-    except Exception as e:
-        await websocket.send_json({"type": "error", "message": f"Invalid message: {e}"})
-        await websocket.close()
-        return
+# @app.websocket("/ws/execute")
+# async def ws_execute(websocket: WebSocket):
+#     await websocket.accept()
+#     try:
+#         raw = await asyncio.wait_for(websocket.receive_text(), timeout=30)
+#         data = json.loads(raw)
+#     except asyncio.TimeoutError:
+#         await websocket.send_json({"type": "error", "message": "No message received in 30s"})
+#         await websocket.close()
+#         return
+#     except Exception as e:
+#         await websocket.send_json({"type": "error", "message": f"Invalid message: {e}"})
+#         await websocket.close()
+#         return
 
-    code  = data.get("code", "").strip()
-    stdin = data.get("stdin", "")
+#     code  = data.get("code", "").strip()
+#     stdin = data.get("stdin", "")
+#     language = data.get("language", "python")
 
-    if not code:
-        await websocket.send_json({"type": "error", "message": "code is required"})
-        await websocket.close()
-        return
+#     if not code:
+#         await websocket.send_json({"type": "error", "message": "code is required"})
+#         await websocket.close()
+#         return
 
-    if len(code) > MAX_CODE_LENGTH:
-        await websocket.send_json({"type": "error", "message": "code too long"})
-        await websocket.close()
-        return
+#     if len(code) > MAX_CODE_LENGTH:
+#         await websocket.send_json({"type": "error", "message": "code too long"})
+#         await websocket.close()
+#         return
 
-    await websocket.send_json({"type": "running"})
+#     await websocket.send_json({"type": "running"})
 
-    try:
-        result = await run_in_thread(code, stdin)
-    except Exception as e:
-        await websocket.send_json({"type": "error", "message": str(e)})
-        await websocket.close()
-        return
+#     try:
+#         result = await run_in_thread(code, stdin, language)
+#     except Exception as e:
+#         await websocket.send_json({"type": "error", "message": str(e)})
+#         await websocket.close()
+#         return
 
-    if result.error:
-        await websocket.send_json({"type": "error", "message": result.error})
-    else:
-        if result.stdout:
-            await websocket.send_json({"type": "stdout", "data": result.stdout})
-        if result.stderr:
-            await websocket.send_json({"type": "stderr", "data": result.stderr})
+#     if result.error:
+#         await websocket.send_json({"type": "error", "message": result.error})
+#     else:
+#         if result.stdout:
+#             await websocket.send_json({"type": "stdout", "data": result.stdout})
+#         if result.stderr:
+#             await websocket.send_json({"type": "stderr", "data": result.stderr})
 
-    await websocket.send_json({
-        "type":        "done",
-        "exit_code":   result.exit_code,
-        "duration_ms": result.duration_ms,
-    })
-    await websocket.close()
+#     await websocket.send_json({
+#         "type":        "done",
+#         "exit_code":   result.exit_code,
+#         "duration_ms": result.duration_ms,
+#     })
+#     await websocket.close()
 
 
 # ---------------------------------------------------------------------------

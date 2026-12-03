@@ -1,2 +1,7 @@
 *env
 .venv
+frontend
+__pycache__/
+uvicorn.log
+CPP_SETUP.md
+examples/

@@ -9,6 +9,8 @@ services:
       - "8000:8000"
     environment:
       - SANDBOX_IMAGE=python-sandbox:latest
+      - CPP_SANDBOX_IMAGE=cpp-sandbox:latest
+      - JAVA_SANDBOX_IMAGE=java-sandbox:latest
     volumes:
       # Mount Docker socket so the API can spawn sibling containers
       - /var/run/docker.sock:/var/run/docker.sock
@@ -21,5 +23,7 @@ services:
       timeout: 5s
       retries: 3
 
-# NOTE: Before running docker compose up, build the sandbox image once:
-#   docker build -t python-sandbox:latest -f docker/Dockerfile.sandbox docker/
+# NOTE: Before running docker compose up, build each sandbox image once:
+#   docker build -t python-sandbox:latest -f docker/Dockerfile.python docker/
+#   docker build -t cpp-sandbox:latest    -f docker/Dockerfile.cpp     docker/
+#   docker build -t java-sandbox:latest   -f docker/Dockerfile.java    docker/

@@ -1,6 +1,9 @@
 FROM python:3.12-slim
 
-# No extra packages — keep the image minimal and attack surface small
+# Preinstall the ML stack used by the practice challenges
+RUN pip install --no-cache-dir numpy pandas scikit-learn scipy matplotlib seaborn statsmodels
+
+# No extra packages beyond the ML stack — keep the image small
 RUN useradd -m -u 1000 sandbox
 
 # Only allow writing to /tmp

@@ -2,10 +2,15 @@
 tests/test_executor.py
 Run with: pytest tests/ -v
 Requires the API to be running on localhost:8000
+
+The language matrix at the bottom is driven by examples/payloads.json, which is
+the same set of example request bodies documented in README.md — so the docs and
+the tests cannot drift apart.
 """
 
 import asyncio
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -14,6 +19,10 @@ import websockets
 
 BASE_URL = "http://localhost:8000"
 WS_URL   = "ws://localhost:8000"
+
+# Compiled languages get a 25s sandbox timeout, so the HTTP client has to wait
+# longer than that before giving up.
+HTTP_TIMEOUT = 90
 
 
 # ---------------------------------------------------------------------------
@@ -130,3 +139,128 @@ class TestExecuteWebSocket:
         stdout_msg = next((m for m in msgs if m["type"] == "stdout"), None)
         assert stdout_msg is not None
         assert "ababab" in stdout_msg["data"]
+
+
+# ---------------------------------------------------------------------------
+# Language selection
+# ---------------------------------------------------------------------------
+
+
+SUPPORTED = ["python", "cpp", "java"]
+
+
+class TestLanguageSelection:
+    def test_python_is_the_default(self):
+        """Omitting `language` keeps the original Python-only behaviour."""
+        r = httpx.post(f"{BASE_URL}/execute", json={"code": 'print("default")'})
+        assert r.status_code == 200
+        assert r.json()["stdout"].strip() == "default"
+
+    def test_unsupported_language_rejected(self):
+        r = httpx.post(
+            f"{BASE_URL}/execute",
+            json={"code": "print(1)", "language": "rust"},
+        )
+        assert r.status_code == 422
+        assert "Unsupported language" in r.text
+
+    @pytest.mark.parametrize("language", SUPPORTED)
+    def test_language_is_accepted(self, language):
+        """Every advertised language must at least have a working image."""
+        payload = {"python": 'print(1)',
+                   "cpp": '#include <iostream>\nint main(){ std::cout << 1; }',
+                   "java": 'public class Main { public static void main(String[] a){ '
+                           'System.out.print(1); } }'}[language]
+        r = httpx.post(
+            f"{BASE_URL}/execute",
+            json={"code": payload, "language": language},
+            timeout=HTTP_TIMEOUT,
+        )
+        assert r.status_code == 200
+        d = r.json()
+        assert d["error"] == "", f"{language}: {d['error']}"
+        assert d["exit_code"] == 0, f"{language}: {d['stderr']}"
+        assert d["stdout"].strip() == "1"
+
+    @pytest.mark.parametrize("language", SUPPORTED)
+    def test_empty_code_rejected(self, language):
+        r = httpx.post(
+            f"{BASE_URL}/execute",
+            json={"code": "   ", "language": language},
+        )
+        assert r.status_code == 422
+
+    @pytest.mark.parametrize("language", SUPPORTED)
+    def test_duration_reported(self, language):
+        payload = {"python": 'print(1)',
+                   "cpp": 'int main(){}',
+                   "java": 'public class Main { public static void main(String[] a){} }'}[language]
+        r = httpx.post(
+            f"{BASE_URL}/execute",
+            json={"code": payload, "language": language},
+            timeout=HTTP_TIMEOUT,
+        )
+        assert r.status_code == 200
+        assert r.json()["duration_ms"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Example payload matrix — every entry in examples/payloads.json
+# ---------------------------------------------------------------------------
+
+
+PAYLOADS_FILE = Path(__file__).resolve().parent.parent / "examples" / "payloads.json"
+
+
+def load_examples():
+    with open(PAYLOADS_FILE, encoding="utf-8") as fh:
+        return json.load(fh)["examples"]
+
+
+EXAMPLES = load_examples()
+
+
+class TestExamplePayloads:
+    """Runs each documented example and checks its declared expectations.
+
+    Keeping the assertions in the JSON means a new documented example is
+    automatically covered by a test.
+    """
+
+    def test_every_language_has_examples(self):
+        langs = {e["language"] for e in EXAMPLES}
+        assert langs == set(SUPPORTED), f"missing examples for {set(SUPPORTED) - langs}"
+
+    @pytest.mark.parametrize("example", EXAMPLES, ids=[e["name"] for e in EXAMPLES])
+    def test_example(self, example):
+        r = httpx.post(
+            f"{BASE_URL}/execute",
+            json=example["payload"],
+            timeout=HTTP_TIMEOUT,
+        )
+        assert r.status_code == 200, r.text
+        d = r.json()
+        exp = example["expect"]
+        ctx = f"{example['name']}: exit={d['exit_code']} stdout={d['stdout']!r} stderr={d['stderr']!r}"
+
+        # `error` is for executor-level failures (missing image, dead daemon) and
+        # should always be empty — a failing *program* reports via exit_code.
+        assert d["error"] == "", ctx
+
+        if "exit_code" in exp:
+            assert d["exit_code"] == exp["exit_code"], ctx
+        if exp.get("exit_code_nonzero"):
+            assert d["exit_code"] != 0, ctx
+        if "stdout_contains" in exp:
+            assert exp["stdout_contains"] in d["stdout"], ctx
+        if "stderr_contains" in exp:
+            assert exp["stderr_contains"] in d["stderr"], ctx
+        if exp.get("stdout_empty"):
+            assert d["stdout"] == "", ctx
+        if exp.get("stderr_empty"):
+            assert d["stderr"] == "", ctx
+
+        # Regression guard: the C++/Java sandboxes used to fail with
+        # "/build/code.cpp: Permission denied" because the /build tmpfs was
+        # mounted root:root 0755. Never let that come back silently.
+        assert "Permission denied" not in d["stderr"], ctx
